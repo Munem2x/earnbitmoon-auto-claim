@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Earnbitmoon  Auto Claim (self-learning v50.11)
+// @name         Earnbitmoon  Auto Claim (self-learning v50.12)
 // @namespace    http://tampermonkey.net/
-// @version      50.11
+// @version      50.12
 // @description  Faucet auto-claim: self-learning, dynamic cooldown, reload-loop guards, debug-gated overlays, improved pixel solver.
 // @match        https://earnbitmoon.club/*
 // @match        https://*.earnbitmoon.club/*
@@ -810,17 +810,6 @@
         return s / n;
     }
 
-    function loadHtml2canvas(){
-        return new Promise(resolve => {
-            if(typeof html2canvas !== 'undefined') return resolve();
-            const s = document.createElement('script');
-            s.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
-            s.onload = () => resolve();
-            s.onerror = () => { warn('html2canvas load failed'); resolve(); };
-            document.head.appendChild(s);
-        });
-    }
-
     //  TURNSTILE
     function isTurnstileActive(){
         const box = $(SEL.turnstileBox);
@@ -984,43 +973,133 @@
         return false;
     }
 
-    // html2canvas re-fetches background-images itself. The captcha's request.php
-    // background renders fine in the page but intermittently fails for html2canvas,
-    // producing "Error loading background-image". Swap it for a data URL (fetched
-    // once, with the page's own cookies) so the capture loads from memory instead
-    // of making a second request that can fail. Returns a restore function.
-    async function toDataUrlBackgrounds(root){
-        if(!root) return null;
-        const els = [root, ...root.querySelectorAll('*')];
-        const saved = [];
-        for(const el of els){
-            const bg = getComputedStyle(el).backgroundImage;
-            if(!bg || bg === 'none') continue;
-            const m = bg.match(/url\(["']?(.*?)["']?\)/);
-            if(!m || !/request\.php/.test(m[1])) continue;
-            const hadInline = el.style.backgroundImage !== '';
-            const inline = el.style.backgroundImage;
-            try{
-                const res = await fetch(m[1], { credentials: 'same-origin' });
-                if(!res.ok) continue;
-                const blob = await res.blob();
-                if(!blob.type || !blob.type.startsWith('image/')) continue;
-                const dataUrl = await new Promise((res2, rej)=>{
-                    const fr = new FileReader();
-                    fr.onload = () => res2(fr.result);
-                    fr.onerror = rej;
-                    fr.readAsDataURL(blob);
-                });
-                el.style.backgroundImage = `url("${dataUrl}")`;
-                saved.push({ el, hadInline, inline });
-            }catch(e){ /* leave untouched */ }
-        }
-        return () => {
-            for(const s of saved){
-                if(s.hadInline) s.el.style.backgroundImage = s.inline;
-                else s.el.style.backgroundImage = '';
-            }
+    // ---- Direct canvas capture (no html2canvas) ----
+    // Load the captcha's own images straight from the page and composite them
+    // into a canvas, replicating what html2canvas was doing for this simple
+    // background+icons layout. html2canvas re-fetched every background-image
+    // itself and intermittently failed on the captcha's request.php image
+    // ("Error loading background-image"); loading the images directly avoids
+    // that second, failing request entirely.
+    const _imgCache = new Map();
+    function loadImg(src){
+        if(!src) return Promise.resolve(null);
+        if(_imgCache.has(src)) return Promise.resolve(_imgCache.get(src));
+        const p = new Promise((resolve) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => resolve(null);
+            im.src = src;
+        });
+        _imgCache.set(src, p);
+        return p;
+    }
+    function _bgParts(v){ return (v && v.includes(',')) ? v.split(',').map(s => s.trim()) : [v || '']; }
+    function _bgLayers(el){
+        const cs = getComputedStyle(el);
+        const urls = (cs.backgroundImage || 'none').split(',').map(s => s.trim()).filter(s => s && s !== 'none');
+        const sizes = _bgParts(cs.backgroundSize), poss = _bgParts(cs.backgroundPosition), reps = _bgParts(cs.backgroundRepeat);
+        const layers = [];
+        urls.forEach((u, i) => {
+            const m = u.match(/url\(["']?(.*?)["']?\)/);
+            if(!m) return;
+            let rep = (reps[i] || 'repeat').split(/\s+/)[0];
+            if(rep === 'repeat-space' || rep === 'repeat-round') rep = 'repeat';
+            layers.push({ url: m[1], size: sizes[i] || 'auto', pos: poss[i] || '0% 0%', repeat: rep });
+        });
+        return { color: cs.backgroundColor, layers };
+    }
+    function _bgSizePx(size, bw, bh, iw, ih){
+        if(!size || size === 'auto') return [iw, ih];
+        if(size === 'cover'){ const s = Math.max(bw / iw, bh / ih); return [iw * s, ih * s]; }
+        if(size === 'contain'){ const s = Math.min(bw / iw, bh / ih); return [iw * s, ih * s]; }
+        const p = String(size).trim().split(/\s+/);
+        const one = (v, base) => {
+            if(!v || v === 'auto') return null;
+            if(v.endsWith('%')) return base * parseFloat(v) / 100;
+            const n = parseFloat(v);
+            return isFinite(n) ? n : null;
         };
+        let sw = one(p[0], bw);
+        let sh = p[1] ? one(p[1], bh) : (p[0] === 'auto' ? null : sw);
+        if(sw === null && sh === null) return [iw, ih];
+        if(sw === null) sw = iw * (sh / ih);
+        if(sh === null) sh = ih * (sw / iw);
+        return [sw, sh];
+    }
+    function _bgPosPx(pos, bw, bh, sw, sh){
+        if(!pos) pos = '0% 0%';
+        const p = String(pos).trim().split(/\s+/);
+        const axis = (v, base, img) => {
+            if(v === 'left' || v === 'top') return 0;
+            if(v === 'center') return (base - img) / 2;
+            if(v === 'right' || v === 'bottom') return base - img;
+            if(v.endsWith('%')) return (base - img) * parseFloat(v) / 100;
+            const n = parseFloat(v);
+            return isFinite(n) ? n : 0;
+        };
+        return [axis(p[0], bw, sw), axis(p[1] || p[0], bh, sh)];
+    }
+    function _drawBgLayer(ctx, img, bx, by, bw, bh, size, pos, repeat){
+        const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+        if(!iw || !ih) return;
+        const [sw, sh] = _bgSizePx(size, bw, bh, iw, ih);
+        const [ox, oy] = _bgPosPx(pos, bw, bh, sw, sh);
+        const sx0 = Math.max(0, -ox), sy0 = Math.max(0, -oy);
+        const sx1 = Math.min(sw, bw - ox), sy1 = Math.min(sh, bh - oy);
+        if(sx1 <= sx0 || sy1 <= sy0) return;
+        if(repeat && repeat !== 'no-repeat'){
+            const tx = Math.floor((bx - ox) / sw) * sw + ox;
+            const ty = Math.floor((by - oy) / sh) * sh + oy;
+            for(let y = ty; y < by + bh; y += sh)
+                for(let x = tx; x < bx + bw; x += sw)
+                    ctx.drawImage(img, x - bx, y - by, sw, sh);
+            return;
+        }
+        const dx = bx + Math.max(0, ox), dy = by + Math.max(0, oy);
+        const dw = sx1 - sx0, dh = sy1 - sy0;
+        ctx.drawImage(img, sx0 * (iw / sw), sy0 * (ih / sh), dw * (iw / sw), dh * (ih / sh), dx, dy, dw, dh);
+    }
+    async function captureContainerCanvas(container){
+        const rect = container.getBoundingClientRect();
+        const W = Math.max(1, Math.round(rect.width)), H = Math.max(1, Math.round(rect.height));
+        let kids = Array.from(container.children);
+        if(kids.length === 1 && kids[0].children.length >= 4) kids = Array.from(kids[0].children);
+        const jobs = [{ el: container, rx: 0, ry: 0, rw: W, rh: H }];
+        for(const el of kids){
+            const r = el.getBoundingClientRect();
+            jobs.push({ el, rx: r.left - rect.left, ry: r.top - rect.top, rw: r.width, rh: r.height });
+        }
+        const urls = new Set();
+        for(const j of jobs){
+            const b = _bgLayers(j.el);
+            for(const l of b.layers) urls.add(l.url);
+            if(!b.layers.length){
+                const imgEl = j.el.tagName === 'IMG' ? j.el : j.el.querySelector('img');
+                if(imgEl && imgEl.src) urls.add(imgEl.src);
+            }
+        }
+        await Promise.all([...urls].map(loadImg));
+        const canvas = document.createElement('canvas');
+        canvas.width = W; canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        for(const j of jobs){
+            const b = _bgLayers(j.el);
+            if(b.color && b.color !== 'transparent' && b.color !== 'rgba(0, 0, 0, 0)'){
+                ctx.fillStyle = b.color; ctx.fillRect(j.rx, j.ry, j.rw, j.rh);
+            }
+            for(const l of b.layers){
+                const img = await loadImg(l.url);
+                if(img) _drawBgLayer(ctx, img, j.rx, j.ry, j.rw, j.rh, l.size, l.pos, l.repeat);
+            }
+            if(!b.layers.length){
+                const imgEl = j.el.tagName === 'IMG' ? j.el : j.el.querySelector('img');
+                if(imgEl){
+                    const img = await loadImg(imgEl.src);
+                    if(img) ctx.drawImage(img, j.rx, j.ry, j.rw, j.rh);
+                }
+            }
+        }
+        return canvas;
     }
 
     // Solve with a timeout guard so a stuck captcha cannot stall the whole loop.
@@ -1058,20 +1137,11 @@
             const container = getIconContainer();
             if(!container){ warn('Icon container gone.'); return false; }
 
-            if(typeof html2canvas !== 'function'){ warn('html2canvas unavailable  cannot pixel-solve.'); return false; }
             let canvas = null;
-            let restoreBg = null;
-            try{
-                restoreBg = await toDataUrlBackgrounds(container);
-                for(let i = 0; i < CFG.CANVAS_CAPTURE_TRIES; i++){
-                    if(currentSolveAbort) return false;
-                    let snapped = null;
-                    try{
-                        snapped = await html2canvas(container, {
-                            useCORS: true, allowTaint: true,
-                            backgroundColor: '#000000', scale: 1, imageTimeout: 3000,
-                        });
-                    }catch(e){ warn('html2canvas err:', e); }
+            for(let i = 0; i < CFG.CANVAS_CAPTURE_TRIES; i++){
+                if(currentSolveAbort) return false;
+                try{
+                    const snapped = await captureContainerCanvas(container);
                     if(snapped){
                         try{
                             const tctx = snapped.getContext('2d', { willReadFrequently: true });
@@ -1079,11 +1149,11 @@
                             if(!isCanvasBlank(test)){ canvas = snapped; break; }
                             warn(`Blank canvas ${i+1}/${CFG.CANVAS_CAPTURE_TRIES}.`);
                         }catch(e){ warn('canvas stat err:', e); }
+                    } else {
+                        warn('Capture returned no canvas.');
                     }
-                    await wait(500 + Math.random() * 500);
-                }
-            } finally {
-                if(restoreBg) restoreBg();
+                }catch(e){ warn('capture err:', e); }
+                await wait(500 + Math.random() * 500);
             }
             if(!canvas){ warn('Canvas blank after retries.'); return false; }
             if(currentSolveAbort){ warn('Solve aborted after capture.'); return false; }
@@ -1674,7 +1744,6 @@
         if(!isModalOpen()){
             log('Opening modal');
             btn.click(); isProcessing = true; state = State.OPENING;
-            await loadHtml2canvas();
             const start = Date.now();
             while(!isModalOpen() && Date.now() - start < 4000) await wait(200);
             if(!isModalOpen()){ warn('Modal did not open.'); isProcessing = false; state = State.IDLE; releaseTabLock(); return; }
@@ -1858,7 +1927,7 @@
                 + `paths=[${pstr}] hist=[${summarizeHistory(20)}] bail="${lastBailReason}" dom="${lastDomDiag}"`);
         }, CFG.HEARTBEAT_MS);
 
-        log('Initialized (v50.11).');
+        log('Initialized (v50.12).');
     }
 
     if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
