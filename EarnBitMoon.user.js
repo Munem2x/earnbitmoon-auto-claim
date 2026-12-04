@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Earnbitmoon  Auto Claim (self-learning v50.10)
+// @name         Earnbitmoon  Auto Claim (self-learning v50.11)
 // @namespace    http://tampermonkey.net/
-// @version      50.10
+// @version      50.11
 // @description  Faucet auto-claim: self-learning, dynamic cooldown, reload-loop guards, debug-gated overlays, improved pixel solver.
 // @match        https://earnbitmoon.club/*
 // @match        https://*.earnbitmoon.club/*
@@ -984,6 +984,45 @@
         return false;
     }
 
+    // html2canvas re-fetches background-images itself. The captcha's request.php
+    // background renders fine in the page but intermittently fails for html2canvas,
+    // producing "Error loading background-image". Swap it for a data URL (fetched
+    // once, with the page's own cookies) so the capture loads from memory instead
+    // of making a second request that can fail. Returns a restore function.
+    async function toDataUrlBackgrounds(root){
+        if(!root) return null;
+        const els = [root, ...root.querySelectorAll('*')];
+        const saved = [];
+        for(const el of els){
+            const bg = getComputedStyle(el).backgroundImage;
+            if(!bg || bg === 'none') continue;
+            const m = bg.match(/url\(["']?(.*?)["']?\)/);
+            if(!m || !/request\.php/.test(m[1])) continue;
+            const hadInline = el.style.backgroundImage !== '';
+            const inline = el.style.backgroundImage;
+            try{
+                const res = await fetch(m[1], { credentials: 'same-origin' });
+                if(!res.ok) continue;
+                const blob = await res.blob();
+                if(!blob.type || !blob.type.startsWith('image/')) continue;
+                const dataUrl = await new Promise((res2, rej)=>{
+                    const fr = new FileReader();
+                    fr.onload = () => res2(fr.result);
+                    fr.onerror = rej;
+                    fr.readAsDataURL(blob);
+                });
+                el.style.backgroundImage = `url("${dataUrl}")`;
+                saved.push({ el, hadInline, inline });
+            }catch(e){ /* leave untouched */ }
+        }
+        return () => {
+            for(const s of saved){
+                if(s.hadInline) s.el.style.backgroundImage = s.inline;
+                else s.el.style.backgroundImage = '';
+            }
+        };
+    }
+
     // Solve with a timeout guard so a stuck captcha cannot stall the whole loop.
     async function solveIconCaptcha(){
         currentSolveAbort = false;
@@ -1021,24 +1060,30 @@
 
             if(typeof html2canvas !== 'function'){ warn('html2canvas unavailable  cannot pixel-solve.'); return false; }
             let canvas = null;
-            for(let i = 0; i < CFG.CANVAS_CAPTURE_TRIES; i++){
-                if(currentSolveAbort) return false;
-                let snapped = null;
-                try{
-                    snapped = await html2canvas(container, {
-                        useCORS: true, allowTaint: true,
-                        backgroundColor: '#000000', scale: 1, imageTimeout: 3000,
-                    });
-                }catch(e){ warn('html2canvas err:', e); }
-                if(snapped){
+            let restoreBg = null;
+            try{
+                restoreBg = await toDataUrlBackgrounds(container);
+                for(let i = 0; i < CFG.CANVAS_CAPTURE_TRIES; i++){
+                    if(currentSolveAbort) return false;
+                    let snapped = null;
                     try{
-                        const tctx = snapped.getContext('2d', { willReadFrequently: true });
-                        const test = tctx.getImageData(0, 0, snapped.width, snapped.height);
-                        if(!isCanvasBlank(test)){ canvas = snapped; break; }
-                        warn(`Blank canvas ${i+1}/${CFG.CANVAS_CAPTURE_TRIES}.`);
-                    }catch(e){ warn('canvas stat err:', e); }
+                        snapped = await html2canvas(container, {
+                            useCORS: true, allowTaint: true,
+                            backgroundColor: '#000000', scale: 1, imageTimeout: 3000,
+                        });
+                    }catch(e){ warn('html2canvas err:', e); }
+                    if(snapped){
+                        try{
+                            const tctx = snapped.getContext('2d', { willReadFrequently: true });
+                            const test = tctx.getImageData(0, 0, snapped.width, snapped.height);
+                            if(!isCanvasBlank(test)){ canvas = snapped; break; }
+                            warn(`Blank canvas ${i+1}/${CFG.CANVAS_CAPTURE_TRIES}.`);
+                        }catch(e){ warn('canvas stat err:', e); }
+                    }
+                    await wait(500 + Math.random() * 500);
                 }
-                await wait(500 + Math.random() * 500);
+            } finally {
+                if(restoreBg) restoreBg();
             }
             if(!canvas){ warn('Canvas blank after retries.'); return false; }
             if(currentSolveAbort){ warn('Solve aborted after capture.'); return false; }
@@ -1813,7 +1858,7 @@
                 + `paths=[${pstr}] hist=[${summarizeHistory(20)}] bail="${lastBailReason}" dom="${lastDomDiag}"`);
         }, CFG.HEARTBEAT_MS);
 
-        log('Initialized (v50.10).');
+        log('Initialized (v50.11).');
     }
 
     if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
